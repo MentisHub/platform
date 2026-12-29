@@ -29,7 +29,7 @@ export function useLiveMetrics(
     if (!event) return;
     const s = stateRef.current;
 
-    for (const series of event.series) {
+    for (const series of [...event.series].sort((a, b) => Number(a.metric.server_round ?? 0) - Number(b.metric.server_round ?? 0))) {
       const name = stripPrefix(series.metric.__name__ ?? "");
       const [ts, raw] = series.value;
       const num = parseFloat(raw);

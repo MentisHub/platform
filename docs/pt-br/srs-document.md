@@ -181,7 +181,7 @@ Um **FAB (Federated Application Bundle)** é um pacote `.fab` contendo o código
 * O sistema deve registrar, para cada rodada (`Round`):
   * número da rodada e status (`STARTED` | `FITTING` | `FIT_FAILED` | `AGGREGATING` | `EVALUATING` | `EVALUATE_AGGREGATING` | `EVALUATE_FAILED` | `FAILED` | `COMPLETED`);
   * lista de nós participantes (`RoundParticipant`).
-* As atualizações de status são recebidas via stream de eventos do Flower SuperLink (RF-P07.2).
+* As atualizações de status são recebidas via stream de eventos por execução do Flower SuperLink (RF-P07.2).
 
 ### RF-P05.5: Controle de Execução
 
@@ -240,13 +240,13 @@ Os possíveis status de uma execução de treinamento são:
 
 ### RF-P07.2: Stream de Eventos do Flower
 
-* O backend deve manter uma conexão gRPC persistente com o SuperLink (`StreamEvents`) para receber eventos de ciclo de vida em tempo real.
-* Os eventos recebidos devem disparar atualizações internas via `EventEmitter2` e refletir no status de `TrainingRun`, `Round` e `Node` no banco de dados.
+* O backend deve manter uma conexão gRPC por execução ativa com o SuperLink (`StreamRunEvents`) para receber eventos de ciclo de vida em tempo real.
+* Cada stream deve ser retomado com `after_task_event_id`; os eventos `TaskEvent` devem ser processados em ordem e disparar atualizações internas via `EventEmitter2` para `TrainingRun`, `Round` e participantes da rodada.
 * Tipos de eventos mapeados:
-  * **Execução:** `RUN_STARTED`, `RUN_COMPLETED`, `RUN_FAILED`
-  * **Rodada:** `ROUND_STARTED`, `ROUND_FIT_STARTED`, `ROUND_FIT_AGGREGATED`, `ROUND_FIT_FAILED`, `ROUND_EVALUATE_STARTED`, `ROUND_EVALUATE_AGGREGATED`, `ROUND_EVALUATE_FAILED`, `ROUND_COMPLETED`, `ROUND_FAILED`
-  * **Nó:** `NODE_FIT_STARTED`, `NODE_FIT_COMPLETED`, `NODE_FIT_FAILED`, `NODE_EVALUATE_STARTED`, `NODE_EVALUATE_COMPLETED`, `NODE_EVALUATE_FAILED`, `NODE_CONNECTED`, `NODE_DISCONNECTED`
-* A conexão deve se reconectar automaticamente em caso de encerramento (5 s se limpo, 10 s se por erro).
+  * **Execução:** `fl.run.started`, `fl.run.completed`, `fl.run.failed`
+  * **Rodada:** `fl.round.started`, `fl.round.fit.*`, `fl.round.evaluate.*`, `fl.round.completed`, `fl.round.failed`
+  * **Nó:** `fl.node.fit.*`, `fl.node.evaluate.*`
+* A conexão deve se reconectar automaticamente após encerramentos não terminais, usando o último cursor confirmado.
 
 ### RF-P07.3: Monitoramento de Treinamentos
 

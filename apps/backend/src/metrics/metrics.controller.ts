@@ -42,7 +42,7 @@ export class ProjMetricsController {
     name: 'step',
     required: false,
     description:
-      'Resolution step as a Prometheus duration string, e.g. "30s", "5m" (default: 1m)',
+      'Resolution step as a Prometheus duration string, e.g. "15s", "5m" (default: 15s)',
   })
   @ApiResponse({
     status: 200,

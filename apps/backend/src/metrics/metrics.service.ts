@@ -54,10 +54,11 @@ export class MetricsService {
     const resolvedStart = run.startedAt
       ? String(Math.floor(run.startedAt.getTime() / 1000))
       : String(now - 86_400);
+    // Export and scraping can finish after Flower marks the run complete.
     const resolvedEnd = run.completedAt
-      ? String(Math.floor(run.completedAt.getTime() / 1000))
+      ? String(Math.min(now, Math.ceil(run.completedAt.getTime() / 1000) + 30))
       : String(now);
-    const resolvedStep = query.step ?? '1m';
+    const resolvedStep = query.step ?? '15s';
     const timeRange = {
       start: resolvedStart,
       end: resolvedEnd,

@@ -18,7 +18,7 @@
   "scripts": {
     "clean": "rm -rf gen dist",
     "build": "tsc --project tsconfig.json",
-    "flower:proto": "protoc --proto_path=/opt/flower-proto --plugin=protoc-gen-ts_proto=$(pnpm bin)/protoc-gen-ts_proto --ts_proto_out=./gen/ts --ts_proto_opt=outputServices=grpc-js,esModuleInterop=true,importSuffix=.js,forceLong=string /opt/flower-proto/flwr/proto/*.proto"
+    "flower:proto": "../../../flower/framework/.venv/bin/python -m grpc_tools.protoc --proto_path=${FLOWER_PROTO_ROOT:-../../../flower/framework/proto} --plugin=protoc-gen-ts_proto=$(pnpm bin)/protoc-gen-ts_proto --ts_proto_out=./gen/ts --ts_proto_opt=outputServices=grpc-js,esModuleInterop=true,importSuffix=.js,forceLong=string ${FLOWER_PROTO_ROOT:-../../../flower/framework/proto}/flwr/proto/*.proto"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.10.2",

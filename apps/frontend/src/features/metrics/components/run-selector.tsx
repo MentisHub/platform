@@ -41,8 +41,11 @@ export function RunSelector({
   activeRun,
   onRunChange,
 }: RunSelectorProps) {
+  const configuration = activeRun?.configuration as Record<string, unknown> | null | undefined;
+  const experimentId = configuration?.["experiment-id"];
+  const seed = configuration?.["experiment-seed"];
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap items-center gap-3">
       <span
         className="font-mono text-[10px] tracking-[0.06em] uppercase shrink-0"
         style={{ color: "var(--text-secondary)" }}
@@ -55,15 +58,21 @@ export function RunSelector({
             <SelectValue placeholder="Select a run…" />
           </SelectTrigger>
           <SelectContent>
-            {runs?.map((run) => (
-              <SelectItem key={run.id} value={run.id}>
-                <span className="flex items-center gap-2">
-                  <RunStatusDot status={run.status} />
-                  {run.id.slice(0, 8)}… ·{" "}
-                  {new Date(run.createdAt).toLocaleDateString()}
-                </span>
-              </SelectItem>
-            ))}
+            {runs?.map((run) => {
+              const cfg = run.configuration as Record<string, unknown> | null;
+              const condition = String(cfg?.["experiment-condition"] ?? "");
+              const scenario = String(cfg?.["experiment-scenario"] ?? "");
+              return (
+                <SelectItem key={run.id} value={run.id}>
+                  <span className="flex items-center gap-2">
+                    <RunStatusDot status={run.status} />
+                    {typeof cfg?.["experiment-id"] === "string"
+                      ? cfg["experiment-id"]
+                      : [condition, scenario, `${run.id.slice(0, 8)}…`].filter(Boolean).join(" · ")}
+                  </span>
+                </SelectItem>
+              );
+            })}
           </SelectContent>
         </Select>
       </div>
@@ -77,6 +86,15 @@ export function RunSelector({
         >
           {activeRun.status}
         </Badge>
+      )}
+      {typeof experimentId === "string" && (
+        <div
+          className="basis-full break-all font-mono text-xs"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          Experiment: {experimentId}
+          {typeof seed === "number" && Number.isFinite(seed) ? ` · Seed: ${seed}` : ""}
+        </div>
       )}
     </div>
   );

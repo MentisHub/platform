@@ -1,8 +1,9 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiOperation,
   ApiParam,
+  ApiQuery,
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
@@ -17,6 +18,7 @@ import {
   CreateTrainingDto,
   StartTrainingResponseDto,
   TrainingRunResponseDto,
+  TrainingEventsQueryDto,
 } from './training.dto';
 
 @ApiTags('training')
@@ -70,6 +72,26 @@ export class ProjTrainingController {
   ): Promise<TrainingRunResponseDto> {
     const run = await this.trainingService.getTrainingRun(trainingId);
     return TrainingRunResponseDto.fromEntity(run);
+  }
+
+  @Get(':trainingId/events')
+  @RequireProjectRole(ProjectRole.MEMBER)
+  @ApiOperation({
+    summary: 'List correlated Flower lifecycle events',
+    description: 'Returns persisted event IDs and phase for a project training run, ordered by task event cursor',
+  })
+  @ApiQuery({ name: 'nodeId', required: false, type: String })
+  @ApiQuery({ name: 'serverRound', required: false, type: Number })
+  @ApiQuery({ name: 'after', required: false, type: String })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiResponse({ status: 200, description: 'Training events returned' })
+  @ApiResponse({ status: 404, description: 'Training run not found' })
+  async listEvents(
+    @Param('projectId', ParseUUIDPipe) projectId: string,
+    @Param('trainingId', ParseUUIDPipe) trainingId: string,
+    @Query() query: TrainingEventsQueryDto,
+  ) {
+    return this.trainingService.listTrainingEvents(projectId, trainingId, query);
   }
 
   @Post()

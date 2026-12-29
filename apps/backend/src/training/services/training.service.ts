@@ -7,6 +7,7 @@ import {
   forwardRef,
 } from '@nestjs/common';
 import { ErrorCode } from '@platform/contracts';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   NodeStatus,
   Prisma,
@@ -16,7 +17,7 @@ import {
 import { NodesService } from 'src/nodes/services/nodes.service';
 import { DockerService } from '../../docker/docker.service';
 import { FabsService } from '../../fabs/fabs.service';
-import { FlowerService } from '../../flower/services/flower.service';
+import { FlowerService, federationNameForProject } from '../../flower/services/flower.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProjectsService } from '../../projects/projects.service';
 import {
@@ -24,6 +25,10 @@ import {
   DeployServerAppInput,
   type RunMetrics,
 } from '../training.interface';
+import {
+  FLOWER_RUN_WATCH_REQUESTED,
+  FlowerRunWatchPayload,
+} from '../../flower/events/constants';
 
 @Injectable()
 export class TrainingService {
@@ -37,6 +42,7 @@ export class TrainingService {
     private readonly fabsService: FabsService,
     private readonly projectsService: ProjectsService,
     private readonly dockerService: DockerService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   async createTrainingRun(input: CreateTrainingRunInput): Promise<TrainingRun> {
@@ -101,6 +107,7 @@ export class TrainingService {
       containerName = await this.dockerService.startSuperExecContainer(
         trainingRunId,
         psk,
+        (trainingRun.configuration as Prisma.JsonObject | null)?.['experiment-condition'] as string | undefined,
       );
 
       await this.nodesService.update(node.id, {
@@ -290,13 +297,28 @@ export class TrainingService {
 
     await this.flowerService.ensureFederationExists(project.id, project.name);
 
+    // Re-attach the current run's nodes to the federation. The SuperLink's
+    // in-memory federation manager loses its state on restart, so ensuring the
+    // federation exists is not enough: the ready nodes must be members again
+    // before StartRun filters them.
+    await Promise.all(
+      readyNodes
+        .filter((node) => Boolean(node.flowerNodeId))
+        .map((node) =>
+          this.flowerService.addNodeToFederation(
+            federationNameForProject(project.id),
+            node.flowerNodeId as string,
+          ),
+        ),
+    );
+
     const fabContent = await this.fabsService.downloadFabById(fab.id);
 
     const flowerRunId = await this.flowerService.startRun({
       fabHash: fab.fabHash,
       fabContent,
       overrideConfig: config ?? undefined,
-      federation: project.id,
+      federation: federationNameForProject(project.id),
     });
 
     await Promise.all(
@@ -324,6 +346,11 @@ export class TrainingService {
       flowerRunId,
     });
 
+    this.eventEmitter.emit(FLOWER_RUN_WATCH_REQUESTED, {
+      runId: trainingRunId,
+      flowerRunId,
+    } satisfies FlowerRunWatchPayload);
+
     return updatedTrainingRun;
   }
 
@@ -348,6 +375,38 @@ export class TrainingService {
       startedAt: run.startedAt,
       completedAt: run.completedAt,
     };
+  }
+
+  async listTrainingEvents(
+    projectId: string,
+    trainingRunId: string,
+    query: { nodeId?: string; serverRound?: number; after?: string; limit: number },
+  ) {
+    const run = await this.prisma.trainingRun.findUnique({
+      where: { id: trainingRunId, projectId },
+      select: { id: true },
+    });
+    if (!run) throw new NotFoundException('Training run not found');
+
+    const rows = await this.prisma.trainingEvent.findMany({
+      where: {
+        runId: trainingRunId,
+        ...(query.nodeId && { nodeId: query.nodeId }),
+        ...(query.serverRound && { serverRound: query.serverRound }),
+        ...(query.after && { taskEventId: { gt: BigInt(query.after) } }),
+      },
+      orderBy: { taskEventId: 'asc' },
+      take: query.limit,
+    });
+    return rows.map((event) => ({
+      taskEventId: event.taskEventId.toString(),
+      eventId: event.eventId,
+      type: event.type,
+      phase: event.phase,
+      nodeId: event.nodeId,
+      serverRound: event.serverRound,
+      timestamp: event.timestamp.toISOString(),
+    }));
   }
 
   async getTrainingRun(trainingRunId: string) {
@@ -407,6 +466,28 @@ export class TrainingService {
     });
   }
 
+  async listActiveFlowerRuns() {
+    return this.prisma.trainingRun
+      .findMany({
+        where: {
+          status: TrainingStatus.RUNNING,
+          flowerRunId: { not: null },
+        },
+        select: { id: true, flowerRunId: true, lastTaskEventId: true },
+      })
+      .then((runs) =>
+        runs.filter(
+          (
+            run,
+          ): run is {
+            id: string;
+            flowerRunId: string;
+            lastTaskEventId: bigint | null;
+          } => run.flowerRunId !== null,
+        ),
+      );
+  }
+
   async completeRun(runId: string, completedAt: Date): Promise<TrainingRun> {
     const existing = await this.prisma.trainingRun.findUnique({
       where: { id: runId },
@@ -420,13 +501,20 @@ export class TrainingService {
       orderBy: { number: 'desc' },
     });
 
-    return this.prisma.trainingRun.update({
-      where: { id: runId },
-      data: {
-        status: TrainingStatus.COMPLETED,
-        completedAt,
-        metrics: latestRound?.metrics ?? Prisma.JsonNull,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const run = await tx.trainingRun.update({
+        where: { id: runId },
+        data: {
+          status: TrainingStatus.COMPLETED,
+          completedAt,
+          metrics: latestRound?.metrics ?? Prisma.JsonNull,
+        },
+      });
+      await tx.node.updateMany({
+        where: { projectId: existing.projectId, status: NodeStatus.TRAINING, flowerNodeId: { not: null } },
+        data: { status: NodeStatus.READY },
+      });
+      return run;
     });
   }
 
@@ -438,12 +526,19 @@ export class TrainingService {
       return existing as TrainingRun;
     }
 
-    return this.prisma.trainingRun.update({
-      where: { id: runId },
-      data: {
-        status: TrainingStatus.FAILED,
-        completedAt,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const run = await tx.trainingRun.update({
+        where: { id: runId },
+        data: {
+          status: TrainingStatus.FAILED,
+          completedAt,
+        },
+      });
+      await tx.node.updateMany({
+        where: { projectId: existing.projectId, status: NodeStatus.TRAINING, flowerNodeId: { not: null } },
+        data: { status: NodeStatus.READY },
+      });
+      return run;
     });
   }
 }

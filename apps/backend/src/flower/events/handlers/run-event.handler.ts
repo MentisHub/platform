@@ -20,14 +20,14 @@ export class RunEventHandler {
     const numRounds = event.metadata['num_rounds'];
 
     await this.trainingService.update(runId, {
-      startedAt: new Date(event.timestamp * 1000),
+      startedAt: event.timestamp,
     });
 
     this.logger.log(
       {
         action: 'run.started',
         runId,
-        numRounds: numRounds ? parseInt(numRounds) : undefined,
+        numRounds: typeof numRounds === 'number' ? numRounds : undefined,
         timestamp: event.timestamp,
       },
       'Training run started',
@@ -41,7 +41,7 @@ export class RunEventHandler {
   }: FlowerRunEventPayload): Promise<void> {
     const result = await this.trainingService.completeRun(
       runId,
-      new Date(event.timestamp * 1000),
+      event.timestamp,
     );
 
     this.logger.log(
@@ -59,14 +59,13 @@ export class RunEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    await this.trainingService.failRun(runId, new Date(event.timestamp * 1000));
+    await this.trainingService.failRun(runId, event.timestamp);
 
     this.logger.error(
       {
         action: 'run.failed',
         runId,
-        errorType: event.metadata['error_type'],
-        errorMessage: event.metadata['error_message'],
+        error: event.metadata['error'],
       },
       'Training run failed',
     );

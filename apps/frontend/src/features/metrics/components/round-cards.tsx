@@ -8,39 +8,47 @@ import { stripPrefix, fmtPct, fmtLoss, fmtNum } from "../utils";
 
 const PAGE_SIZE = 8;
 
+const ROUND_METRIC_NAMES: Record<string, true> = {
+  fl_server_round_current: true,
+  fl_server_aggregated_accuracy: true,
+  fl_server_aggregated_train_loss: true,
+  fl_server_aggregated_eval_loss: true,
+  fl_server_train_examples_total: true,
+};
+
 export function buildRoundMetrics(
   series: { metric: Record<string, string>; values: [number, string][] }[],
 ): RoundMetrics[] {
-  const roundSeries     = series.find((s) => stripPrefix(s.metric.__name__ ?? "") === "fl_server_round_current"          && !s.metric.node_id);
-  const accSeries       = series.find((s) => stripPrefix(s.metric.__name__ ?? "") === "fl_server_aggregated_accuracy"    && !s.metric.node_id);
-  const trainLossSeries = series.find((s) => stripPrefix(s.metric.__name__ ?? "") === "fl_server_aggregated_train_loss"  && !s.metric.node_id);
-  const evalLossSeries  = series.find((s) => stripPrefix(s.metric.__name__ ?? "") === "fl_server_aggregated_eval_loss"   && !s.metric.node_id);
-  const examplesSeries  = series.find((s) => stripPrefix(s.metric.__name__ ?? "") === "fl_server_train_examples_total"   && !s.metric.node_id);
-
-  if (!roundSeries) return [];
-
-  const lookup = (s: typeof accSeries) => {
-    const m = new Map<number, number>();
-    for (const [t, v] of s?.values ?? []) { const n = parseFloat(v); if (Number.isFinite(n)) m.set(t, n); }
-    return m;
-  };
-  const accMap       = lookup(accSeries);
-  const trainLossMap = lookup(trainLossSeries);
-  const evalLossMap  = lookup(evalLossSeries);
-  const examplesMap  = lookup(examplesSeries);
-
   const roundMap = new Map<number, RoundMetrics>();
-  for (const [ts, val] of roundSeries.values) {
-    const round = Math.round(parseFloat(val));
-    if (!Number.isFinite(round) || round <= 0) continue;
-    const get = (m: Map<number, number>) => m.get(ts) ?? null;
-    roundMap.set(round, {
-      round,
-      acc:           get(accMap),
-      trainLoss:     get(trainLossMap),
-      evalLoss:      get(evalLossMap),
-      trainExamples: get(examplesMap),
-    });
+  for (const { metric, values } of series) {
+    if (metric.node_id) continue;
+    const round = Number(metric.server_round);
+    if (!Number.isInteger(round) || round <= 0) continue;
+
+    const name = stripPrefix(metric.__name__ ?? "");
+    if (!Object.hasOwn(ROUND_METRIC_NAMES, name)) continue;
+
+    let value: number | null = null;
+    for (let i = values.length - 1; i >= 0; i--) {
+      const parsed = Number(values[i][1]);
+      if (Number.isFinite(parsed)) {
+        value = parsed;
+        break;
+      }
+    }
+    if (value === null) continue;
+
+    let entry = roundMap.get(round);
+    if (!entry) {
+      entry = { round, acc: null, trainLoss: null, evalLoss: null, trainExamples: null };
+      roundMap.set(round, entry);
+    }
+    switch (name) {
+      case "fl_server_aggregated_accuracy": entry.acc = value; break;
+      case "fl_server_aggregated_train_loss": entry.trainLoss = value; break;
+      case "fl_server_aggregated_eval_loss": entry.evalLoss = value; break;
+      case "fl_server_train_examples_total": entry.trainExamples = value; break;
+    }
   }
 
   return Array.from(roundMap.values()).sort((a, b) => a.round - b.round);

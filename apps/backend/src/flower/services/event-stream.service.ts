@@ -6,173 +6,266 @@ import {
   OnModuleInit,
   forwardRef,
 } from '@nestjs/common';
-import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Event, EventType } from '@platform/proto';
+import { OnEvent, EventEmitter2 } from '@nestjs/event-emitter';
+import { TaskEvent } from '@platform/proto';
+import { PrismaService } from '../../prisma/prisma.service';
 import { TrainingService } from '../../training/services/training.service';
 import {
-  EVENT_TYPE_MAP,
-  FlowerEvents,
-  FlowerNodeLifecyclePayload,
+  FLOWER_RUN_WATCH_REQUESTED,
   FlowerRunEventPayload,
+  FlowerRunWatchPayload,
 } from '../events/constants';
+import { parseTaskEvent } from '../events/task-event';
 import { FlowerService } from './flower.service';
 
 @Injectable()
 export class FlowerEventStreamService implements OnModuleInit, OnModuleDestroy {
   private readonly logger: Logger = new Logger(FlowerEventStreamService.name);
-  private isStreamActive = false;
-  private restartTimeout?: NodeJS.Timeout;
-  private streamHadError = false;
-  private lastTimestamp = 0;
+  private readonly watchers = new Map<
+    string,
+    {
+      flowerRunId: string;
+      lastTaskEventId?: bigint;
+      restartTimeout?: NodeJS.Timeout;
+      stream?: { cancel(): void };
+      stopped: boolean;
+    }
+  >();
 
   constructor(
     private readonly flowerService: FlowerService,
     @Inject(forwardRef(() => TrainingService))
     private readonly trainingService: TrainingService,
+    private readonly prisma: PrismaService,
     private readonly eventEmitter: EventEmitter2,
   ) {}
 
-  onModuleInit() {
-    this.start();
+  async onModuleInit() {
+    const activeRuns = await this.trainingService.listActiveFlowerRuns();
+    for (const run of activeRuns) {
+      this.watchRun({
+        runId: run.id,
+        flowerRunId: run.flowerRunId,
+        afterTaskEventId: run.lastTaskEventId,
+      });
+    }
   }
 
   onModuleDestroy() {
-    this.stop();
+    for (const [runId, watcher] of this.watchers) {
+      watcher.stopped = true;
+      if (watcher.restartTimeout) clearTimeout(watcher.restartTimeout);
+      watcher.stream?.cancel();
+      this.watchers.delete(runId);
+    }
   }
 
-  start(): void {
-    if (this.isStreamActive) {
-      this.logger.warn(
-        {
-          action: 'stream.start',
-          issue: 'already_active',
-        },
-        'Global event stream is already active',
-      );
+  @OnEvent(FLOWER_RUN_WATCH_REQUESTED)
+  watchRun({
+    runId,
+    flowerRunId,
+    afterTaskEventId,
+  }: FlowerRunWatchPayload): void {
+    if (this.watchers.has(runId)) {
       return;
     }
 
-    this.logger.log(
-      {
-        action: 'stream.start',
-      },
-      'Starting flower event stream',
+    this.watchers.set(runId, { flowerRunId, stopped: false });
+    this.watchers.get(runId)!.lastTaskEventId = afterTaskEventId ?? undefined;
+    this.startStream(runId);
+  }
+
+  private startStream(runId: string): void {
+    const watcher = this.watchers.get(runId);
+    if (!watcher || watcher.stopped) return;
+
+    const stream = this.flowerService.streamRunEvents(
+      watcher.flowerRunId,
+      watcher.lastTaskEventId?.toString(),
     );
-    this.isStreamActive = true;
+    watcher.stream = stream;
+    let processing = Promise.resolve();
+    let streamFailed = false;
 
-    const stream = this.flowerService.streamEvents(this.lastTimestamp);
-
-    stream.on(
-      'data',
-      (response: { events: Event[]; latestTimestamp: number }) => {
-        if (response.latestTimestamp > this.lastTimestamp) {
-          this.lastTimestamp = response.latestTimestamp;
+    stream.on('data', (response: { taskEvent?: TaskEvent }) => {
+      if (!response.taskEvent) return;
+      processing = processing.then(async () => {
+        if (streamFailed) return;
+        const acknowledged = await this.processEvent(runId, response.taskEvent!);
+        if (!acknowledged) {
+          streamFailed = true;
+          stream.cancel();
+          this.scheduleRestart(runId);
+          return;
         }
-        if (response.events?.length > 0) {
-          for (const event of response.events) {
-            void this.processEvent(event);
-          }
-        }
-      },
-    );
+        watcher.lastTaskEventId = BigInt(response.taskEvent!.id);
+      });
+    });
 
-    stream.on('error', () => {
-      this.streamHadError = true;
+    stream.on('error', (error) => {
+      this.logger.warn(
+        {
+          action: 'stream.error',
+          runId,
+          flowerRunId: watcher.flowerRunId,
+          err: error,
+        },
+        'Flower run event stream interrupted',
+      );
+      this.scheduleRestart(runId);
     });
 
     stream.on('end', () => {
-      this.isStreamActive = false;
-      const hadError = this.streamHadError;
-      this.streamHadError = false;
-      this.scheduleRestart(hadError ? 10000 : 5000);
+      void processing
+        .then(async () => {
+          if (streamFailed) return;
+          const status = await this.flowerService.getRunStatus(watcher.flowerRunId);
+          if (status.status !== 'finished') return;
+          if (status.subStatus === 'completed') {
+            await this.trainingService.completeRun(runId, new Date());
+          } else {
+            await this.trainingService.failRun(runId, new Date());
+          }
+        })
+        .catch((error) => {
+          this.logger.warn(
+            { action: 'stream.status_unavailable', runId, err: error },
+            'Flower run status could not be confirmed',
+          );
+        })
+        .finally(() => this.scheduleRestart(runId));
     });
   }
 
-  stop(): void {
-    if (this.restartTimeout) {
-      clearTimeout(this.restartTimeout);
-      this.restartTimeout = undefined;
-    }
-    this.isStreamActive = false;
+  private scheduleRestart(runId: string): void {
+    const watcher = this.watchers.get(runId);
+    if (!watcher || watcher.stopped) return;
 
-    this.logger.log(
-      {
-        action: 'stream.stop',
-      },
-      'Event stream stopped',
-    );
-  }
-
-  private scheduleRestart(delayMs: number): void {
-    if (this.restartTimeout) {
-      clearTimeout(this.restartTimeout);
-    }
+    if (watcher.restartTimeout) clearTimeout(watcher.restartTimeout);
 
     this.logger.log(
       {
         action: 'stream.restart_scheduled',
-        delayMs,
+        runId,
+        flowerRunId: watcher.flowerRunId,
+        delayMs: 5000,
       },
-      'Scheduling event stream restart',
+      'Scheduling Flower run event stream restart',
     );
 
-    this.restartTimeout = setTimeout(() => this.start(), delayMs);
+    watcher.restartTimeout = setTimeout(() => {
+      void this.restart(runId);
+    }, 5000);
   }
 
-  private async processEvent(event: Event): Promise<void> {
+  private async restart(runId: string): Promise<void> {
+    const current = this.watchers.get(runId);
+    if (!current || current.stopped) return;
+    current.restartTimeout = undefined;
+
     try {
-      if (
-        event.eventType === EventType.NODE_CONNECTED ||
-        event.eventType === EventType.NODE_DISCONNECTED
-      ) {
-        const eventName =
-          event.eventType === EventType.NODE_CONNECTED
-            ? FlowerEvents.NODE_CONNECTED
-            : FlowerEvents.NODE_DISCONNECTED;
-
-        this.eventEmitter.emit(eventName, {
-          event,
-        } satisfies FlowerNodeLifecyclePayload);
-        return;
+      const activeRun = (await this.trainingService.listActiveFlowerRuns()).find(
+        (run) => run.id === runId,
+      );
+      if (this.watchers.get(runId) !== current || current.stopped) return;
+      this.watchers.delete(runId);
+      if (activeRun) {
+        this.watchRun({
+          runId: activeRun.id,
+          flowerRunId: activeRun.flowerRunId,
+          afterTaskEventId: activeRun.lastTaskEventId,
+        });
       }
+    } catch (error) {
+      this.logger.warn(
+        { action: 'stream.restart_unavailable', runId, err: error },
+        'Flower run event stream restart could not be completed',
+      );
+      this.scheduleRestart(runId);
+    }
+  }
 
-      if (!event.runId) {
-        this.logger.debug(
-          {
-            action: 'event.process',
-            eventType: EventType[event.eventType],
-            issue: 'missing_run_id',
-          },
-          'Event missing run ID',
-        );
-        return;
-      }
+  private async processEvent(
+    runId: string,
+    taskEvent: TaskEvent,
+  ): Promise<boolean> {
+    try {
+      const eventId = BigInt(taskEvent.id);
+      if (eventId <= 0n) return true;
+      await this.prisma.$transaction(async (tx) => {
+        const run = await tx.trainingRun.findUnique({
+          where: { id: runId },
+          select: { lastTaskEventId: true, flowerRunId: true },
+        });
+        if (
+          !run ||
+          (run.lastTaskEventId !== null && eventId <= run.lastTaskEventId)
+        )
+          return;
 
-      const run = await this.trainingService.getRunByFlowerId(event.runId);
-      if (!run) {
-        return;
-      }
-      const runId = run.id;
+        if (run.flowerRunId !== taskEvent.runId) {
+          this.logger.warn(
+            { action: 'event.run_mismatch', runId, taskEventId: taskEvent.id },
+            'Flower task event rejected for a different run',
+          );
+          await tx.trainingRun.update({
+            where: { id: runId },
+            data: { lastTaskEventId: eventId },
+          });
+          return;
+        }
 
-      const eventName = EVENT_TYPE_MAP[event.eventType];
-      if (!eventName) {
-        return;
-      }
+        let event;
+        try {
+          event = parseTaskEvent(taskEvent);
+        } catch (error) {
+          this.logger.warn(
+            { action: 'event.parse', runId, eventId: taskEvent.id, error },
+            'Invalid Flower task event acknowledged without projection',
+          );
+        }
+        if (event) {
+          const existing = await tx.trainingEvent.findUnique({
+            where: { runId_eventId: { runId, eventId: event.eventId } },
+            select: { id: true },
+          });
+          if (!existing) {
+            await this.eventEmitter.emitAsync(event.type, {
+              runId,
+              event,
+            } satisfies FlowerRunEventPayload);
+            await tx.trainingEvent.create({
+              data: {
+                runId,
+                taskEventId: eventId,
+                eventId: event.eventId,
+                type: event.type,
+                phase: event.phase,
+                nodeId: event.nodeId,
+                serverRound: event.serverRound,
+                timestamp: event.timestamp,
+              },
+            });
+          }
+        }
 
-      this.eventEmitter.emit(eventName, {
-        runId,
-        event,
-      } satisfies FlowerRunEventPayload);
+        await tx.trainingRun.update({
+          where: { id: runId },
+          data: { lastTaskEventId: eventId },
+        });
+      });
+      return true;
     } catch (error) {
       this.logger.error(
         {
           action: 'event.process',
           err: error instanceof Error ? error : new Error(String(error)),
-          eventType: EventType[event.eventType],
-          runId: event.runId,
+          eventType: taskEvent.event,
+          runId,
         },
         'Error processing event',
       );
+      return false;
     }
   }
 }

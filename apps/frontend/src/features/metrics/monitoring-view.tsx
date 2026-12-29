@@ -26,6 +26,8 @@ import { EmptyState } from "./components/empty-state";
 import { RunSelector } from "./components/run-selector";
 import { NODE_COLORS } from "../nodes/utils";
 import type { HistoryPoint } from "./types";
+import { useFlowerEvents, summarizeFlowerRun } from "@/features/training/api";
+import { FlowerEvents } from "./components/flower-events";
 
 function prefersRoundAxis(name: string): boolean {
   return name.includes("_duration") || name.includes("_seconds");
@@ -44,15 +46,25 @@ interface MonitoringViewProps {
   initialRunId?: string;
 }
 
-export function MonitoringView({
-  projectId,
-  initialRunId,
-}: MonitoringViewProps) {
-  usePushCrumb({ label: "Monitoring" });
+export function MonitoringView({ projectId, initialRunId }: MonitoringViewProps) {
+  const [selectedRunId, setSelectedRunId] = useState(initialRunId);
+  const { data: runs } = useTrainingRuns(projectId);
+  const runId = selectedRunId ?? runs?.[0]?.id;
+  function selectRun(id: string) {
+    setSelectedRunId(id);
+    const url = new URL(window.location.href);
+    url.searchParams.set("run", id);
+    window.history.replaceState(window.history.state, "", url);
+  }
+  return <MonitoringRun key={runId ?? "empty"} projectId={projectId} initialRunId={runId} onRunChange={selectRun} />;
+}
 
-  const [selectedRunId, setSelectedRunId] = useState<string | undefined>(
-    initialRunId,
-  );
+function MonitoringRun({
+  projectId,
+  initialRunId: selectedRunId,
+  onRunChange,
+}: MonitoringViewProps & { onRunChange: (id: string) => void }) {
+  usePushCrumb({ label: "Monitoring" });
 
   const { org } = useCurrentOrg();
   const { data: runs, isLoading: runsLoading } = useTrainingRuns(projectId);
@@ -77,6 +89,9 @@ export function MonitoringView({
     | undefined;
   const totalRounds = cfg?.["num-rounds"] ? Number(cfg["num-rounds"]) : null;
   const totalEpochs = cfg?.["num-epochs"] ? Number(cfg["num-epochs"]) : null;
+  const condition = String(cfg?.["condition"] ?? cfg?.["experiment-condition"] ?? "");
+  const appMetricsEnabled = condition === "C0" || condition === "C1" ? false : undefined;
+  const flowerEventsEnabled = condition !== "C0" && condition !== "C2";
 
   const isRunLive = activeRun ? !activeRun.completedAt : false;
   const { event, connected } = useMetricsStream(
@@ -84,12 +99,14 @@ export function MonitoringView({
     isRunLive ? activeRunId : undefined,
   );
   const { live, rev: liveRev } = useLiveMetrics(event, nodeNameMap);
+  const flower = useFlowerEvents(projectId, activeRunId ?? "", isRunLive, !!activeRun && flowerEventsEnabled);
+  const flowerSummary = useMemo(() => summarizeFlowerRun(flower.data ?? []), [flower.data]);
 
-  const { data: rangeData, isLoading: rangeLoading } = useQuery({
+  const { data: rangeData, isLoading: rangeLoading, error: rangeError } = useQuery({
     queryKey: ["metrics", "range", projectId, activeRunId],
-    queryFn: () => metricsApi.range(projectId, activeRunId!, { step: "1m" }),
+    queryFn: () => metricsApi.range(projectId, activeRunId!, { step: "15s" }),
     enabled: !!activeRunId,
-    refetchInterval: false,
+    refetchInterval: isRunLive ? 10_000 : false,
     staleTime: 30_000,
   });
 
@@ -107,19 +124,18 @@ export function MonitoringView({
     () => buildRoundMetrics(rangeData?.series ?? []),
     [rangeData],
   );
-  const currentRound = hasLiveData
-    ? live.server.round
-    : (roundMetrics[roundMetrics.length - 1]?.round ?? 0);
+  const currentRound = Math.max(live.server.round, roundMetrics.at(-1)?.round ?? 0, flowerSummary.currentRound ?? 0);
 
   const roundMarkers = useMemo<RoundMarker[]>(() => {
-    const roundSeries = (rangeData?.series ?? []).find(
-      (s) =>
-        stripPrefix(s.metric.__name__ ?? "") === "fl_server_round_current" &&
-        !s.metric.node_id,
-    );
-    if (!roundSeries) return [];
+    const eventMarkers = (flower.data ?? [])
+      .filter((event) => event.type === "fl.round.started" && event.serverRound !== null)
+      .map((event) => ({ t: Date.parse(event.timestamp) / 1000, round: event.serverRound! }));
+    if (eventMarkers.length > 0) return eventMarkers;
+    const roundValues = (rangeData?.series ?? []).filter(
+      (series) => stripPrefix(series.metric.__name__ ?? "") === "fl_server_round_current" && !series.metric.node_id,
+    ).flatMap((series) => series.values).sort(([a], [b]) => a - b);
     const seen = new Map<number, number>();
-    for (const [t, v] of roundSeries.values) {
+    for (const [t, v] of roundValues) {
       const round = Math.round(parseFloat(v));
       if (!Number.isFinite(round) || round <= 0) continue;
       if (!seen.has(round)) seen.set(round, t);
@@ -127,17 +143,37 @@ export function MonitoringView({
     return Array.from(seen.entries())
       .map(([round, t]) => ({ round, t }))
       .sort((a, b) => a.round - b.round);
-  }, [rangeData]);
+  }, [rangeData, flower.data]);
+
+  const workerIds = useMemo(() => Array.from(new Set([
+    ...(rangeData?.series ?? []).flatMap((series) => series.metric.node_id ? [series.metric.node_id] : []),
+    ...(flower.data ?? []).flatMap((event) => event.nodeId ? [event.nodeId] : []),
+  ])).sort(), [rangeData, flower.data]);
+
+  const components = useMemo(() => [
+    ...workerIds.map((id) => ({ id, label: nodeNameMap.get(id) ?? `node-${id.slice(-6)}`, role: "Worker" })),
+    { id: "", label: "ServerApp", role: "Coordinator" },
+  ].map((actor) => {
+    const names = new Set((rangeData?.series ?? [])
+      .filter((series) => (series.metric.node_id ?? "") === actor.id && series.values.length > 0)
+      .map((series) => stripPrefix(series.metric.__name__ ?? "")));
+    return { ...actor, resources: {
+      CPU: names.has("fl_node_cpu_usage_ratio"),
+      Memory: names.has("fl_node_memory_used_bytes") || names.has("fl_node_memory_usage_ratio"),
+      GPU: names.has("fl_node_gpu_utilization_ratio"),
+      Disk: names.has("fl_node_disk_used_bytes") || names.has("fl_node_disk_usage_ratio"),
+    } };
+  }), [rangeData, workerIds, nodeNameMap]);
 
   // Auto-discover server-level metrics — split by type: charts vs stat cards
   const { serverCharts, serverStats } = useMemo(() => {
     type Meta = { type?: string; help?: string };
     const seriesMap = new Map<string, [number, string][]>();
     const metaMap = new Map<string, Meta>();
-    for (const s of rangeData?.series ?? []) {
+    for (const s of [...(rangeData?.series ?? [])].sort((a, b) => Number(a.metric.server_round ?? 0) - Number(b.metric.server_round ?? 0))) {
       if (s.metric.node_id) continue;
       const name = stripPrefix(s.metric.__name__ ?? "");
-      if (!name) continue;
+      if (!name || name === "target_info") continue;
       if (s.metadata) metaMap.set(name, s.metadata);
       if (metricCategory(name, metaMap.get(name)) === "skip") continue;
       const existing = seriesMap.get(name) ?? [];
@@ -192,7 +228,7 @@ export function MonitoringView({
         title,
         data,
         lines: [{ key: "value", color: "#10b981" }],
-        config: { value: { label: title, color: "#10b981" } } as ChartConfig,
+        config: { value: { label: "ServerApp", color: "#10b981" } } as ChartConfig,
         xAxis: prefersRoundAxis(name) ? ("round" as const) : ("time" as const),
       });
     }
@@ -204,20 +240,21 @@ export function MonitoringView({
   // Auto-discover client-level metrics (has node_id), one chart per metric with one line per node
   const clientCharts = useMemo(() => {
     const seriesMap = new Map<string, Map<string, [number, string][]>>();
-    for (const s of rangeData?.series ?? []) {
+    for (const s of [...(rangeData?.series ?? [])].sort((a, b) => Number(a.metric.server_round ?? 0) - Number(b.metric.server_round ?? 0))) {
       const nid = s.metric.node_id;
       if (!nid) continue;
       const name = stripPrefix(s.metric.__name__ ?? "");
-      if (!name || metricCategory(name, s.metadata ?? undefined) !== "chart")
+      if (!name || name === "target_info" || metricCategory(name, s.metadata ?? undefined) !== "chart")
         continue;
       if (!seriesMap.has(name)) seriesMap.set(name, new Map());
-      seriesMap.get(name)!.set(nid, s.values);
+      const values = seriesMap.get(name)!.get(nid) ?? [];
+      seriesMap.get(name)!.set(nid, values.concat(s.values));
     }
     return Array.from(seriesMap.entries()).flatMap(([name, nodeMap]) => {
-      const nodeIds = Array.from(nodeMap.keys());
+      const nodeIds = Array.from(nodeMap.keys()).sort();
       const tsMap = new Map<number, Record<string, number>>();
       for (const nid of nodeIds) {
-        const key = `node_${nid.slice(-6)}`;
+        const key = `node_${nid}`;
         for (const [t, v] of nodeMap.get(nid)!) {
           const n = parseFloat(v);
           if (!Number.isFinite(n)) continue;
@@ -231,15 +268,15 @@ export function MonitoringView({
         .map(([t, v]) => ({ t, ...v }));
       if (data.length < 2) return [];
       const lines = nodeIds.map((nid, i) => ({
-        key: `node_${nid.slice(-6)}`,
-        color: NODE_COLORS[i % NODE_COLORS.length],
+        key: `node_${nid}`,
+        color: NODE_COLORS[workerIds.indexOf(nid) % NODE_COLORS.length],
       }));
       const config: ChartConfig = Object.fromEntries(
         nodeIds.map((nid, i) => [
-          `node_${nid.slice(-6)}`,
+          `node_${nid}`,
           {
-            label: nodeNameMap.get(nid) ?? `node-${nid.slice(-6)}`,
-            color: NODE_COLORS[i % NODE_COLORS.length],
+            label: `${nodeNameMap.get(nid) ?? `node-${nid.slice(-6)}`} · Worker`,
+            color: NODE_COLORS[workerIds.indexOf(nid) % NODE_COLORS.length],
           },
         ]),
       );
@@ -256,7 +293,7 @@ export function MonitoringView({
         },
       ];
     });
-  }, [rangeData, nodeNameMap]);
+  }, [rangeData, nodeNameMap, workerIds]);
 
   const hasRuns = (runs?.length ?? 0) > 0;
 
@@ -281,20 +318,38 @@ export function MonitoringView({
               runs={runs}
               activeRunId={activeRunId}
               activeRun={activeRun}
-              onRunChange={setSelectedRunId}
+              onRunChange={onRunChange}
             />
 
-            {/* Live — server overview + node cards (only when streaming) */}
-            {hasLiveData && (
+            <section className="flex flex-col gap-2" aria-label="Monitored components">
+              <h2 className="text-sm font-semibold">Monitored components · {workerIds.length} workers + ServerApp</h2>
+              <p className="text-xs text-muted-foreground">Availability below is for this selected run. Missing measurements are not zero; coincident curves still have separate legend entries.</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                {components.map((actor) => (
+                  <div key={actor.id || "server"} className="rounded-sm border p-3 text-xs">
+                    <strong>{actor.label}</strong><p className="text-muted-foreground">{actor.role}</p>
+                    {Object.entries(actor.resources).map(([name, available]) => (
+                      <p key={name} className="mt-1">{name}: {rangeLoading ? "Loading" : rangeError ? "Unavailable" : available ? "Collected" : "Not collected"}</p>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </section>
+            {appMetricsEnabled === false && <p className="rounded-sm border p-3 text-sm">FL App training metrics (accuracy, loss, epoch and batch) are not collected in {condition}. Resource metrics and Flower events are independent signals.</p>}
+            <FlowerEvents events={flower.data ?? []} nodeNameMap={nodeNameMap} loading={flower.isLoading} error={flower.error} enabled={flowerEventsEnabled} />
+
+            {rangeError && <p role="alert" className="rounded-sm border p-3 text-sm">Could not load metrics for this run. Resource availability is unknown until the query succeeds.</p>}
+            {/* Training overview is separate from host/resource telemetry. */}
+            {hasLiveData && appMetricsEnabled !== false && (
               <>
                 <ServerOverview
-                  server={live.server}
+                  server={{ ...live.server, round: currentRound }}
                   totalRounds={totalRounds}
                   extraStats={serverStats.map((s) => ({ label: s.title, value: s.value }))}
                 />
-                {totalRounds !== null && live.server.round > 0 && (
+                {totalRounds !== null && currentRound > 0 && (
                   <RoundProgress
-                    current={live.server.round}
+                    current={currentRound}
                     total={totalRounds}
                   />
                 )}
@@ -355,59 +410,26 @@ export function MonitoringView({
               </div>
             )}
 
-            {/* Server-level charts (auto-discovered) */}
-            {!rangeLoading && serverCharts.length > 0 && (
-              <>
-                <div className="flex flex-col gap-0.5">
-                  <Label className="text-[9px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
-                    Aggregated trends
-                  </Label>
-                  <p className="text-xs text-muted-foreground">
-                    Global model performance after aggregation
-                  </p>
-                </div>
+            {!rangeLoading && [
+              { title: "Worker resources", description: "Exporter host/VM, filesystem and shared-device counters — not isolated worker-process cost. Co-located coordinator work is included in shared scopes. Physical, VM and container measurements are separate, not additive; sealed run evidence records the deployment attribution.", charts: clientCharts.filter((chart) => chart.name.startsWith("fl_node_")) },
+              { title: "ServerApp resources", description: "Coordinator measurements, separate from the three workers. Not an aggregated resource total.", charts: serverCharts.filter((chart) => chart.name.startsWith("fl_node_")) },
+              { title: "Aggregated model performance", description: "One global model after aggregation — one ServerApp curve is expected.", charts: serverCharts.filter((chart) => chart.name.startsWith("fl_server_")) },
+              { title: "ServerApp instrumentation", description: "Additional measured ServerApp signals, separate from model quality and host resources.", charts: serverCharts.filter((chart) => !chart.name.startsWith("fl_node_") && !chart.name.startsWith("fl_server_")) },
+              { title: "Per-worker training metrics", description: "Accuracy, loss and training progress for each worker.", charts: clientCharts.filter((chart) => !chart.name.startsWith("fl_node_")) },
+            ].map((section) => section.charts.length > 0 && (
+              <section key={section.title} className="flex flex-col gap-2">
+                <h2 className="text-sm font-semibold">{section.title}</h2>
+                <p className="text-xs text-muted-foreground">{section.description}</p>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {serverCharts.map((chart) => (
-                    <TrendChart
-                      key={chart.name}
-                      title={chart.title}
-                      data={chart.data}
-                      lines={chart.lines}
-                      config={chart.config}
-                      roundMarkers={roundMarkers}
-                      xAxis={chart.xAxis}
-                    />
+                  {section.charts.map((chart) => (
+                    <TrendChart key={chart.name} title={`${section.title === "ServerApp resources" ? "ServerApp · " : section.title === "Worker resources" ? "Workers · " : ""}${chart.title}`} metricName={chart.name}
+                      description={chart.name.startsWith("fl_node_") ? `${chart.lines.length} component(s) measured` : undefined}
+                      data={chart.data} lines={chart.lines} config={chart.config}
+                      roundMarkers={roundMarkers} xAxis={chart.xAxis} />
                   ))}
                 </div>
-              </>
-            )}
-
-            {/* Per-client charts (auto-discovered) */}
-            {!rangeLoading && clientCharts.length > 0 && (
-              <>
-                <div className="flex flex-col gap-0.5">
-                  <Label className="text-[9px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
-                    Per-client metrics
-                  </Label>
-                  <p className="text-xs text-muted-foreground">
-                    Individual node performance per round
-                  </p>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {clientCharts.map((chart) => (
-                    <TrendChart
-                      key={chart.name}
-                      title={chart.title}
-                      data={chart.data}
-                      lines={chart.lines}
-                      config={chart.config}
-                      roundMarkers={roundMarkers}
-                      xAxis={chart.xAxis}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
+              </section>
+            ))}
 
             {/* Waiting state — run selected but no data yet */}
             {!rangeLoading &&
@@ -419,8 +441,7 @@ export function MonitoringView({
                   className="flex items-center gap-2 font-mono text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  <WifiOff size={13} /> No metrics yet — run must be active to
-                  stream live data
+                  <WifiOff size={13} /> No metric samples recorded for this selected run.
                 </div>
               )}
           </>

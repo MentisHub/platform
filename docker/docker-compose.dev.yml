@@ -28,6 +28,7 @@ services:
       BACKEND_CA_PATH: /usr/src/app/certs/ca.crt
       BACKEND_CA_KEY_PATH: /usr/src/app/certs/ca.key
       DOCKER_SOCKET: /var/run/docker.sock
+      FL_APP_IMAGE: ${FL_APP_IMAGE:-mentishub/fl-app:latest}
     networks:
       - mentishub-network
     depends_on:

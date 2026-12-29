@@ -10,10 +10,9 @@ export class RoundEventHandler {
 
   constructor(private readonly roundService: RoundService) {}
 
-  private async resolveRound(runId: string, metadata: Record<string, string>) {
-    const num = parseInt(metadata?.['round'] ?? '');
-    if (!isNaN(num) && num > 0) {
-      return this.roundService.findByNumber(runId, num);
+  private async resolveRound(runId: string, serverRound?: number) {
+    if (serverRound) {
+      return this.roundService.findByNumber(runId, serverRound);
     }
     return this.roundService.getLatestRound(runId);
   }
@@ -23,7 +22,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const roundNumber = parseInt(event.metadata['round']);
+    const roundNumber = event.serverRound;
     if (!roundNumber) {
       this.logger.warn(
         {
@@ -40,7 +39,7 @@ export class RoundEventHandler {
       runId,
       number: roundNumber,
       status: RoundStatus.STARTED,
-      startedAt: new Date(event.timestamp * 1000),
+      startedAt: event.timestamp,
     });
 
     this.logger.log(
@@ -59,7 +58,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -79,28 +78,28 @@ export class RoundEventHandler {
     });
   }
 
-  @OnEvent(FlowerEvents.ROUND_FIT_AGGREGATED)
-  async handleRoundFitAggregated({
+  @OnEvent(FlowerEvents.ROUND_FIT_COMPLETED)
+  async handleRoundFitCompleted({
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
-          action: 'round.fit_aggregated',
+          action: 'round.fit_completed',
           runId,
           issue: 'round_not_found',
         },
-        'No round found for fit aggregated event',
+        'No round found for fit completed event',
       );
       return;
     }
 
     if (round.status !== RoundStatus.FITTING) return;
 
-    const numResults = parseInt(event.metadata['num_results'] || '0');
-    const numFailures = parseInt(event.metadata['num_failures'] || '0');
+    const numResults = Number(event.metadata['num_results'] ?? 0);
+    const numFailures = Number(event.metadata['num_failures'] ?? 0);
 
     await this.roundService.updateRound(round.id, {
       status: RoundStatus.AGGREGATING,
@@ -110,7 +109,7 @@ export class RoundEventHandler {
 
     this.logger.debug(
       {
-        action: 'round.fit_aggregated',
+        action: 'round.fit_completed',
         runId,
         roundId: round.id,
         roundNumber: round.number,
@@ -118,7 +117,7 @@ export class RoundEventHandler {
         numFailures,
         totalParticipants: numResults + numFailures,
       },
-      'Round fit phase aggregated',
+      'Round fit phase completed',
     );
   }
 
@@ -127,7 +126,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -157,8 +156,7 @@ export class RoundEventHandler {
         runId,
         roundId: round.id,
         roundNumber: round.number,
-        errorType: event.metadata['error_type'],
-        errorMessage: event.metadata['error_message'],
+        error: event.metadata['error'],
       },
       'Round fit phase failed',
     );
@@ -169,7 +167,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -189,20 +187,20 @@ export class RoundEventHandler {
     });
   }
 
-  @OnEvent(FlowerEvents.ROUND_EVALUATE_AGGREGATED)
-  async handleRoundEvaluateAggregated({
+  @OnEvent(FlowerEvents.ROUND_EVALUATE_COMPLETED)
+  async handleRoundEvaluateCompleted({
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
-          action: 'round.evaluate_aggregated',
+          action: 'round.evaluate_completed',
           runId,
           issue: 'round_not_found',
         },
-        'No round found for evaluate aggregated event',
+        'No round found for evaluate completed event',
       );
       return;
     }
@@ -216,13 +214,13 @@ export class RoundEventHandler {
 
     this.logger.debug(
       {
-        action: 'round.evaluate_aggregated',
+        action: 'round.evaluate_completed',
         runId,
         roundId: round.id,
         roundNumber: round.number,
         metrics: event.metadata,
       },
-      'Round evaluate phase aggregated',
+      'Round evaluate phase completed',
     );
   }
 
@@ -231,7 +229,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -256,8 +254,7 @@ export class RoundEventHandler {
         runId,
         roundId: round.id,
         roundNumber: round.number,
-        errorType: event.metadata['error_type'],
-        errorMessage: event.metadata['error_message'],
+        error: event.metadata['error'],
       },
       'Round evaluate phase failed',
     );
@@ -268,7 +265,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -289,7 +286,7 @@ export class RoundEventHandler {
 
     await this.roundService.updateRound(round.id, {
       status: RoundStatus.COMPLETED,
-      completedAt: new Date(event.timestamp * 1000),
+      completedAt: event.timestamp,
     });
 
     this.logger.log(
@@ -308,7 +305,7 @@ export class RoundEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -329,7 +326,7 @@ export class RoundEventHandler {
 
     await this.roundService.updateRound(round.id, {
       status: RoundStatus.FAILED,
-      completedAt: new Date(event.timestamp * 1000),
+      completedAt: event.timestamp,
     });
 
     this.logger.error(
@@ -338,8 +335,7 @@ export class RoundEventHandler {
         runId,
         roundId: round.id,
         roundNumber: round.number,
-        errorType: event.metadata['error_type'],
-        errorMessage: event.metadata['error_message'],
+        error: event.metadata['error'],
       },
       'Round failed',
     );

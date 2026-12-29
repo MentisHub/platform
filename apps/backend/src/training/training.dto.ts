@@ -9,6 +9,22 @@ import {
 import type { TrainingRun } from '@prisma/client';
 import { createZodDto } from 'nestjs-zod';
 
+import { z } from 'zod';
+
+const flowerId = z.string().regex(/^[1-9]\d{0,19}$/).refine(
+  (value) => BigInt(value) <= 18446744073709551615n,
+);
+export const trainingEventsQuerySchema = z.object({
+  nodeId: flowerId.optional(),
+  serverRound: z.coerce.number().int().positive().optional(),
+  after: z.string().regex(/^[1-9]\d{0,18}$/).refine(
+    (value) => BigInt(value) <= 9223372036854775807n,
+  ).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+export class TrainingEventsQueryDto extends createZodDto(trainingEventsQuerySchema) {}
+
 export class CreateTrainingDto extends createZodDto(createTrainingSchema) {}
 
 export class RunTrainingDto extends createZodDto(runTrainingSchema) {}

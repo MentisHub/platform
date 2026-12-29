@@ -6,6 +6,10 @@ import { Federation } from '@platform/proto/dist/gen/ts/flwr/proto/federation';
 import * as fs from 'fs';
 import { StartRunOptions } from '../flower.interface';
 
+export function federationNameForProject(projectId: string): string {
+  return "fed" + projectId.replace(/-/g, "").slice(0, 29);
+}
+
 @Injectable()
 export class FlowerService implements OnModuleInit {
   private readonly logger: Logger = new Logger(FlowerService.name);
@@ -82,7 +86,11 @@ export class FlowerService implements OnModuleInit {
   ): Promise<Federation | undefined> {
     return new Promise((resolve, reject) => {
       this.controlClient.createFederation(
-        { federationName: projectId, description: description || '' },
+        {
+          federationName: federationNameForProject(projectId),
+          description: description || '',
+          simulation: false,
+        },
         new Metadata(),
         (error, response) => {
           if (error) {
@@ -102,13 +110,17 @@ export class FlowerService implements OnModuleInit {
   ): Promise<string | undefined> {
     return new Promise((resolve, reject) => {
       this.controlClient.createFederation(
-        { federationName: projectId, description: description || '' },
+        {
+          federationName: federationNameForProject(projectId),
+          description: description || '',
+          simulation: false,
+        },
         new Metadata(),
         (createError, response) => {
           if (createError) {
             // Treat "already exists" as success
             if (createError.message?.includes('already exists')) {
-              resolve(projectId);
+              resolve(federationNameForProject(projectId));
               return;
             }
             reject(createError);
@@ -159,9 +171,7 @@ export class FlowerService implements OnModuleInit {
     });
   }
 
-  private toScalarMap(
-    config: Record<string, unknown>,
-  ): Record<string, object> {
+  private toScalarMap(config: Record<string, unknown>): Record<string, object> {
     const result: Record<string, object> = {};
     for (const [key, value] of Object.entries(config)) {
       if (typeof value === 'boolean') {
@@ -183,10 +193,10 @@ export class FlowerService implements OnModuleInit {
         verifications: {},
       },
       overrideConfig: this.toScalarMap(options.overrideConfig || {}),
+      overrideFederationConfig: undefined,
       federation: options.federation || '@none/default',
       appSpec: '',
-      federationOptions: undefined,
-      installDeps: true,
+      connectorRefs: [],
     };
 
     return new Promise((resolve, reject) => {
@@ -228,10 +238,32 @@ export class FlowerService implements OnModuleInit {
     });
   }
 
-  streamEvents(afterTimestamp: number = 0) {
-    const stream = this.controlClient.streamEvents(
+  async getRunStatus(runId: string): Promise<{ status: string; subStatus: string }> {
+    return new Promise((resolve, reject) => {
+      this.controlClient.listRuns(
+        { runId },
+        new Metadata(),
+        (error, response) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          const status = response?.runDict[runId]?.status;
+          if (!status) {
+            reject(new Error('Flower run status unavailable'));
+            return;
+          }
+          resolve({ status: status.status, subStatus: status.subStatus });
+        },
+      );
+    });
+  }
+
+  streamRunEvents(runId: string, afterTaskEventId?: string) {
+    const stream = this.controlClient.streamRunEvents(
       {
-        afterTimestamp,
+        runId,
+        ...(afterTaskEventId ? { afterTaskEventId } : {}),
       },
       new Metadata(),
     );

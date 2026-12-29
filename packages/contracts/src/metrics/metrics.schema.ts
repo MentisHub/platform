@@ -5,7 +5,7 @@ export const metricsQuerySchema = z.object({
     .string()
     .optional()
     .describe(
-      'Resolution step as Prometheus duration string, e.g. "30s", "1m" (default: 1m)',
+      'Resolution step as Prometheus duration string, e.g. "15s", "1m" (default: 15s)',
     ),
 });
 

@@ -33,6 +33,7 @@ model TrainingRun {
   status        TrainingStatus @default(PENDING)
   metrics       Json? // Stores final metrics like loss, accuracy, etc.
   flowerRunId   String?        @unique @map("flower_run_id") @db.VarChar(100)
+  lastTaskEventId BigInt?      @map("last_task_event_id")
   configuration Json?
 
   serverAppId String? @map("serverapp_id") @db.Uuid
@@ -45,12 +46,33 @@ model TrainingRun {
   completedAt DateTime? @map("completed_at")
 
   rounds        Round[]
+  events        TrainingEvent[]
   serverAppNode Node?   @relation(fields: [serverAppId], references: [id], onDelete: SetNull)
   fab           Fab?    @relation(fields: [fabId], references: [id], onDelete: SetNull)
   project       Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   @@index([projectId, status])
   @@map("training_runs")
+  @@schema("platform")
+}
+
+model TrainingEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  runId       String   @map("run_id") @db.Uuid
+  taskEventId BigInt   @map("task_event_id")
+  eventId     String   @map("event_id") @db.Uuid
+  type        String   @db.VarChar(80)
+  phase       String   @db.VarChar(16)
+  nodeId      String?  @map("node_id") @db.VarChar(100)
+  serverRound Int?     @map("server_round")
+  timestamp   DateTime
+
+  run TrainingRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, taskEventId])
+  @@unique([runId, eventId])
+  @@index([runId, nodeId, serverRound, taskEventId])
+  @@map("training_events")
   @@schema("platform")
 }
 

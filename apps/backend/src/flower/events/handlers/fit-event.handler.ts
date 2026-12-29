@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
-import { NodeStatus } from '@prisma/client';
+import { NodeStatus, Prisma } from '@prisma/client';
 import { NodesService } from 'src/nodes/services/nodes.service';
 import { RoundParticipantService } from '../../../training/services/round-participant.service';
 import { RoundService } from '../../../training/services/round.service';
@@ -16,10 +16,9 @@ export class FitEventHandler {
     private readonly roundParticipantService: RoundParticipantService,
   ) {}
 
-  private async resolveRound(runId: string, metadata: Record<string, string>) {
-    const num = parseInt(metadata?.['round'] ?? '');
-    if (!isNaN(num) && num > 0) {
-      return this.roundService.findByNumber(runId, num);
+  private async resolveRound(runId: string, serverRound?: number) {
+    if (serverRound) {
+      return this.roundService.findByNumber(runId, serverRound);
     }
     return this.roundService.getLatestRound(runId);
   }
@@ -29,6 +28,7 @@ export class FitEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
+    if (!event.nodeId) return;
     const node = await this.nodeService.findByFlowerNodeId(event.nodeId);
     if (!node) {
       this.logger.warn(
@@ -43,7 +43,7 @@ export class FitEventHandler {
       return;
     }
 
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -62,7 +62,7 @@ export class FitEventHandler {
       this.roundParticipantService.upsert({
         roundId: round.id,
         nodeId: node.id,
-        startedAt: new Date(event.timestamp * 1000),
+        startedAt: event.timestamp,
         metrics: {},
       }),
     ];
@@ -79,12 +79,13 @@ export class FitEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
+    if (!event.nodeId) return;
     const node = await this.nodeService.findByFlowerNodeId(event.nodeId);
     if (!node) {
       return;
     }
 
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -102,8 +103,8 @@ export class FitEventHandler {
     await this.roundParticipantService.upsert({
       roundId: round.id,
       nodeId: node.id,
-      completedAt: new Date(event.timestamp * 1000),
-      metrics: event.metadata,
+      completedAt: event.timestamp,
+      metrics: event.metadata as Prisma.InputJsonValue,
     });
   }
 
@@ -112,12 +113,13 @@ export class FitEventHandler {
     runId,
     event,
   }: FlowerRunEventPayload): Promise<void> {
+    if (!event.nodeId) return;
     const node = await this.nodeService.findByFlowerNodeId(event.nodeId);
     if (!node) {
       return;
     }
 
-    const round = await this.resolveRound(runId, event.metadata);
+    const round = await this.resolveRound(runId, event.serverRound);
     if (!round) {
       this.logger.warn(
         {
@@ -136,9 +138,12 @@ export class FitEventHandler {
       this.roundParticipantService.upsert({
         roundId: round.id,
         nodeId: node.id,
-        completedAt: new Date(event.timestamp * 1000),
-        failureReason: event.metadata['error_message'],
-        metrics: event.metadata,
+        completedAt: event.timestamp,
+        failureReason:
+          typeof event.metadata['error'] === 'string'
+            ? event.metadata['error']
+            : undefined,
+        metrics: event.metadata as Prisma.InputJsonValue,
       }),
       this.nodeService.update(node.id, { status: NodeStatus.READY }),
     ]);
@@ -151,7 +156,7 @@ export class FitEventHandler {
         roundNumber: round.number,
         nodeId: node.id,
         flowerNodeId: event.nodeId,
-        failureReason: event.metadata['error_message'],
+        failureReason: event.metadata['error'],
       },
       'Node failed fit phase',
     );

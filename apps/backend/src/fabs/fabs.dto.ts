@@ -20,7 +20,7 @@ export class FabResponseDto extends createZodDto(fabResponseSchema) {
       id: fab.id,
       name: fab.name,
       publisherName: fab.publisherName,
-      description: fab.description,
+      description: fab.description ?? undefined,
       fabHash: fab.fabHash,
       version: fab.version,
       storagePath: fab.storagePath,

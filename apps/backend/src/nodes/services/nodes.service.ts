@@ -12,7 +12,7 @@ import { Node, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import { DockerService } from '../../docker/docker.service';
-import { FlowerService } from '../../flower/services/flower.service';
+import { FlowerService, federationNameForProject } from '../../flower/services/flower.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ProjectsService } from '../../projects/projects.service';
 import {
@@ -329,7 +329,7 @@ export class NodesService {
         );
 
         await this.flowerService.addNodeToFederation(
-          node.project.id,
+          federationNameForProject(node.project.id),
           flowerNodeId,
         );
 
@@ -364,12 +364,16 @@ export class NodesService {
       pemPublicKey,
     );
 
+    // Physical SuperNodes bootstrap outside the backend process. Activation
+    // registers the node with Flower, so a connected node with a persisted
+    // Flower ID has completed bootstrap: mark it READY immediately.
+    const nodeConnected = Boolean(flowerNodeId);
     await this.prisma.node.update({
       where: { id: node.id },
       data: {
         // Server apps don't connect to Flower as SuperNodes, so they never receive
         // a NODE_CONNECTED event. Transition them to READY immediately.
-        status: isServerApp ? 'READY' : 'INITIALIZING',
+        status: isServerApp || nodeConnected ? 'READY' : 'INITIALIZING',
         flowerNodeId,
         ecPublicKey,
         activatedAt: new Date(),

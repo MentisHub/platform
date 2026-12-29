@@ -44,7 +44,7 @@ export const queryKeys = {
   fabs: {
     all: ["fabs"] as const,
     lists: () => [...queryKeys.fabs.all, "list"] as const,
-    list: (orgId: string, params?: ListFabsQuery) =>
+    list: (orgId: string, params?: Partial<ListFabsQuery>) =>
       [...queryKeys.fabs.lists(), orgId, params] as const,
     details: () => [...queryKeys.fabs.all, "detail"] as const,
     detail: (id: string) => [...queryKeys.fabs.details(), id] as const,
